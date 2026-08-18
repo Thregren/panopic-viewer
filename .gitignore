@@ -1,0 +1,16 @@
+.DS_Store
+
+# 本地开发缓存与工具数据
+.codegraph/
+.reasonix/
+
+# 样例照片（约 235 MB，仅本地测试用）
+pano/
+
+# 构建产物与分发包
+build/
+DerivedData/
+dist/
+*.dmg
+*.xcuserstate
+xcuserdata/

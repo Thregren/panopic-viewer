@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <!-- 背景：苹果“天气 / 查找”式蓝青渐变 -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7DD3FC"/>
+      <stop offset="0.45" stop-color="#38BDF8"/>
+      <stop offset="1" stop-color="#2563EB"/>
+    </linearGradient>
+
+    <!-- 左上角柔光 -->
+    <radialGradient id="lightGrad" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 内圆玻璃高光（镜头质感） -->
+    <radialGradient id="sheenGrad" cx="0.38" cy="0.30" r="0.65">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- 图层 1：圆角渐变背景 -->
+  <rect x="32" y="32" width="960" height="960" rx="228" fill="url(#bgGrad)"/>
+
+  <!-- 图层 2：左上柔光 -->
+  <circle cx="300" cy="250" r="460" fill="url(#lightGrad)"/>
+
+  <!-- 图层 3：白色圆环（360° 全景镜头） -->
+  <circle cx="512" cy="512" r="274" fill="#E8F1FE"/>
+
+  <!-- 图层 4：内圆（沿用背景渐变 + 玻璃高光） -->
+  <circle cx="512" cy="512" r="218" fill="url(#bgGrad)"/>
+  <circle cx="512" cy="512" r="218" fill="url(#sheenGrad)"/>
+</svg>
