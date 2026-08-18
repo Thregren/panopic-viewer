@@ -1,6 +1,7 @@
 import SwiftUI
 import SceneKit
 import AppKit
+import QuartzCore
 
 // MARK: - Panorama Viewer View
 
@@ -8,6 +9,7 @@ struct PanoramaViewerView: View {
     @ObservedObject var sequence: PhotoSequence
     @State private var loadTask: Task<Void, Never>? = nil
     @State private var loadedTexture: NSImage? = nil
+    private static let textureLoader = TextureLoader()
 
     var body: some View {
         PanoSceneKitView(
@@ -19,12 +21,13 @@ struct PanoramaViewerView: View {
             navigationOverlay
         }
         .background(Color.black)
-        .onChange(of: sequence.selectedIndex) { _, newIndex in
-            loadTexture(for: newIndex)
+        .onChange(of: sequence.selectedPhoto?.id) { _, _ in
+            loadTexture(for: sequence.selectedIndex)
         }
         .onAppear {
             loadTexture(for: sequence.selectedIndex)
         }
+        .onDisappear { loadTask?.cancel() }
     }
 
     // MARK: - Navigation Overlay
@@ -92,38 +95,48 @@ struct PanoramaViewerView: View {
         let cachedData = photo.imageData
 
         loadTask = Task {
-            // 只把 Sendable 的 URL/Data 传入后台任务，避免把整个 PanoramaPhoto 带进 detached 作用域。
-            let data: Data? = await Task.detached {
-                if let cachedData { return cachedData }
-                return PhotoLoaderService.loadImageData(for: url)
-            }.value
+            do {
+                // The actor serializes full-resolution decoding. Cancellation now
+                // propagates to the worker instead of leaving detached tasks running.
+                let loaded = try await Self.textureLoader.load(url: url, cachedData: cachedData)
+                try Task.checkCancellation()
 
-            // 被取消的任务直接退出，不要清空当前纹理，避免快速切换时白屏。
-            guard !Task.isCancelled else { return }
-
-            // 仅当当前任务确实需要显示这张图、且读取失败时才清空。
-            guard let data else { loadedTexture = nil; return }
-
-            let cgImage: CGImage? = await Task.detached {
-                PhotoLoaderService.decodeImage(from: data)
-            }.value
-
-            guard !Task.isCancelled else { return }
-
-            if let cg = cgImage {
-                loadedTexture = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-            } else {
+                guard sequence.photos.indices.contains(index),
+                      sequence.photos[index].id == photoID else { return }
+                loadedTexture = NSImage(
+                    cgImage: loaded.image,
+                    size: NSSize(width: loaded.image.width, height: loaded.image.height)
+                )
+                sequence.updateImageData(loaded.data, at: index)
+                sequence.trimImageDataCache()
+            } catch is CancellationError {
+                // Keep the current texture while the replacement is being loaded.
+            } catch {
+                guard !Task.isCancelled,
+                      sequence.photos.indices.contains(index),
+                      sequence.photos[index].id == photoID else { return }
                 loadedTexture = nil
+                sequence.errorMessage = "无法载入 \(photo.fileName)：\(error.localizedDescription)"
             }
-
-            // 序列可能已被新加载替换：仅当同一照片仍在该位置时才回写缓存。
-            guard sequence.photos.indices.contains(index),
-                  sequence.photos[index].id == photoID else { return }
-            sequence.updateImageData(data, at: index)
-            sequence.trimImageDataCache()
         }
     }
 
+}
+
+private struct LoadedTexture: Sendable {
+    let data: Data
+    let image: CGImage
+}
+
+private actor TextureLoader {
+    func load(url: URL, cachedData: Data?) throws -> LoadedTexture {
+        try Task.checkCancellation()
+        let data = try cachedData ?? PhotoLoaderService.loadImageData(for: url)
+        try Task.checkCancellation()
+        let image = try PhotoLoaderService.decodeImage(from: data)
+        try Task.checkCancellation()
+        return LoadedTexture(data: data, image: image)
+    }
 }
 
 // MARK: - Custom SCNView Subclass
@@ -141,15 +154,6 @@ private final class PanoSCNView: SCNView {
         coordinator?.handleScrollWheel(event)
     }
 
-    override func keyDown(with event: NSEvent) {
-        if !event.isARepeat {
-            coordinator?.handleKeyDown(event)
-        }
-    }
-
-    override func keyUp(with event: NSEvent) {
-        coordinator?.handleKeyUp(event)
-    }
 }
 
 // MARK: - SceneKit NSViewRepresentable
@@ -189,6 +193,7 @@ private struct PanoSceneKitView: NSViewRepresentable {
         context.coordinator.onSelectPrevious = onSelectPrevious
         context.coordinator.onSelectNext = onSelectNext
         scnView.coordinator = context.coordinator
+        context.coordinator.attachDisplayLink(to: scnView)
 
         // Ensure keyboard focus
         DispatchQueue.main.async {
@@ -248,6 +253,11 @@ private struct PanoSceneKitView: NSViewRepresentable {
         Coordinator()
     }
 
+    static func dismantleNSView(_ scnView: PanoSCNView, coordinator: Coordinator) {
+        coordinator.tearDown()
+        scnView.coordinator = nil
+    }
+
     // MARK: - Coordinator
 
     final class Coordinator: NSObject {
@@ -264,61 +274,69 @@ private struct PanoSceneKitView: NSViewRepresentable {
 
         // Input state
         private var pressedKeys: Set<Character> = []
-        private var needsDisplayLinkTick = false
-        private var displayLink: CVDisplayLink?
+        private var displayLink: CADisplayLink?
         private var localKeyMonitor: Any?
-        private var switchCooldown: Int = 0
+        private var appResignObserver: NSObjectProtocol?
+        private var lastPhotoSwitchTime: CFTimeInterval = 0
 
         override init() {
             super.init()
-            setupDisplayLink()
             setupKeyMonitors()
+            appResignObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.resetInput()
+            }
         }
 
         deinit {
-            if let link = displayLink { CVDisplayLinkStop(link) }
-            if let m = localKeyMonitor { NSEvent.removeMonitor(m) }
+            displayLink?.invalidate()
+            if let localKeyMonitor { NSEvent.removeMonitor(localKeyMonitor) }
+            if let appResignObserver { NotificationCenter.default.removeObserver(appResignObserver) }
         }
 
         // MARK: Display Link
 
-        private func setupDisplayLink() {
-            var link: CVDisplayLink?
-            CVDisplayLinkCreateWithActiveCGDisplays(&link)
-            guard let link else { return }
-
-            let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-            CVDisplayLinkSetOutputCallback(link, { _, _, _, _, _, userInfo -> CVReturn in
-                guard let userInfo else { return kCVReturnSuccess }
-                let coordinator = Unmanaged<Coordinator>.fromOpaque(userInfo).takeUnretainedValue()
-                guard coordinator.needsDisplayLinkTick else { return kCVReturnSuccess }
-                DispatchQueue.main.async {
-                    coordinator.updateFrame()
-                }
-                return kCVReturnSuccess
-            }, selfPtr)
-
-            CVDisplayLinkStart(link)
+        func attachDisplayLink(to view: NSView) {
+            displayLink?.invalidate()
+            let link = view.displayLink(target: self, selector: #selector(updateFrame(_:)))
+            link.isPaused = true
+            link.add(to: .main, forMode: .common)
             displayLink = link
         }
 
-        private func updateFrame() {
+        func tearDown() {
+            resetInput()
+            displayLink?.invalidate()
+            displayLink = nil
+            if let localKeyMonitor {
+                NSEvent.removeMonitor(localKeyMonitor)
+                self.localKeyMonitor = nil
+            }
+            if let appResignObserver {
+                NotificationCenter.default.removeObserver(appResignObserver)
+                self.appResignObserver = nil
+            }
+        }
+
+        @objc private func updateFrame(_ displayLink: CADisplayLink) {
             guard !pressedKeys.isEmpty else { return }
+            let elapsed = min(displayLink.duration, 1.0 / 30.0)
 
             let yawDelta: Float = (pressedKeys.contains("a") ? 1 : 0) + (pressedKeys.contains("d") ? -1 : 0)
             let pitchDelta: Float = (pressedKeys.contains("w") ? 1 : 0) + (pressedKeys.contains("s") ? -1 : 0)
             if yawDelta != 0 || pitchDelta != 0 {
-                cameraController.rotate(yaw: yawDelta, pitch: pitchDelta)
+                cameraController.rotateWithKeyboard(yaw: yawDelta, pitch: pitchDelta, elapsed: elapsed)
             }
 
-            if pressedKeys.contains("z") { cameraController.zoomIn() }
-            if pressedKeys.contains("c") { cameraController.zoomOut() }
+            if pressedKeys.contains("z") { cameraController.zoomIn(elapsed: elapsed) }
+            if pressedKeys.contains("c") { cameraController.zoomOut(elapsed: elapsed) }
 
-            if switchCooldown > 0 {
-                switchCooldown -= 1
-            } else {
-                if pressedKeys.contains("q") { onSelectPrevious?(); switchCooldown = 15 }
-                if pressedKeys.contains("e") { onSelectNext?(); switchCooldown = 15 }
+            if displayLink.timestamp - lastPhotoSwitchTime >= 0.25 {
+                if pressedKeys.contains("q") { onSelectPrevious?(); lastPhotoSwitchTime = displayLink.timestamp }
+                if pressedKeys.contains("e") { onSelectNext?(); lastPhotoSwitchTime = displayLink.timestamp }
             }
         }
 
@@ -326,20 +344,35 @@ private struct PanoSceneKitView: NSViewRepresentable {
 
         private func setupKeyMonitors() {
             localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyUp, .keyDown]) { [weak self] event in
+                guard let self,
+                      event.window === self.scnView?.window,
+                      !(event.window?.firstResponder is NSTextView),
+                      event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+                    return event
+                }
                 if event.type == .keyUp {
-                    self?.handleKeyUp(event)
+                    self.handleKeyUp(event)
                 } else if !event.isARepeat {
-                    self?.handleKeyDown(event)
+                    self.handleKeyDown(event)
                 }
                 return event
             }
         }
 
         func handleKeyDown(_ event: NSEvent) {
-            guard let chars = event.charactersIgnoringModifiers, let key = chars.first else { return }
+            guard let chars = event.charactersIgnoringModifiers?.lowercased(), let key = chars.first else { return }
             switch key {
             case "w", "s", "a", "d", "q", "e", "z", "c":
-                needsDisplayLinkTick = true; pressedKeys.insert(key)
+                if pressedKeys.insert(key).inserted {
+                    displayLink?.isPaused = false
+                    if key == "q" {
+                        onSelectPrevious?()
+                        lastPhotoSwitchTime = CACurrentMediaTime()
+                    } else if key == "e" {
+                        onSelectNext?()
+                        lastPhotoSwitchTime = CACurrentMediaTime()
+                    }
+                }
             case "x":
                 cameraController.resetFov()
             default:
@@ -348,15 +381,20 @@ private struct PanoSceneKitView: NSViewRepresentable {
         }
 
         func handleKeyUp(_ event: NSEvent) {
-            guard let chars = event.charactersIgnoringModifiers, let key = chars.first else { return }
+            guard let chars = event.charactersIgnoringModifiers?.lowercased(), let key = chars.first else { return }
             pressedKeys.remove(key)
-            if pressedKeys.isEmpty { needsDisplayLinkTick = false }
+            if pressedKeys.isEmpty { displayLink?.isPaused = true }
+        }
+
+        private func resetInput() {
+            pressedKeys.removeAll()
+            displayLink?.isPaused = true
         }
 
         // MARK: Mouse
 
         func handleMouseDrag(_ event: NSEvent) {
-            cameraController.rotate(yaw: Float(-event.deltaX), pitch: Float(-event.deltaY), bySensitivity: true)
+            cameraController.rotate(yaw: Float(-event.deltaX), pitch: Float(-event.deltaY))
         }
 
         func handleScrollWheel(_ event: NSEvent) {
@@ -372,28 +410,34 @@ private struct PanoSceneKitView: NSViewRepresentable {
         private var yaw: Float = 0
         private var pitch: Float = 0
         private let dragSensitivity: Float = 0.005
-        private let keySpeed: Float = 0.02
+        private let keySpeed: Float = 1.2
         private let minFov: CGFloat = 20
         private let maxFov: CGFloat = 120
         private let defaultFov: CGFloat = 75
-        private let fovSpeed: CGFloat = 0.5
+        private let fovSpeed: CGFloat = 30
 
-        func rotate(yaw yawDelta: Float, pitch pitchDelta: Float, bySensitivity: Bool = false) {
-            let factor = bySensitivity ? dragSensitivity : keySpeed
-            yaw += yawDelta * factor
-            pitch += pitchDelta * factor
+        func rotate(yaw yawDelta: Float, pitch pitchDelta: Float) {
+            yaw += yawDelta * dragSensitivity
+            pitch += pitchDelta * dragSensitivity
             pitch = max(-.pi / 2 + 0.01, min(.pi / 2 - 0.01, pitch))
             applyRotation()
         }
 
-        func zoomIn() {
-            guard let cam = scnView?.pointOfView?.camera else { return }
-            cam.fieldOfView = min(maxFov, cam.fieldOfView + fovSpeed)
+        func rotateWithKeyboard(yaw yawDelta: Float, pitch pitchDelta: Float, elapsed: CFTimeInterval) {
+            yaw += yawDelta * keySpeed * Float(elapsed)
+            pitch += pitchDelta * keySpeed * Float(elapsed)
+            pitch = max(-.pi / 2 + 0.01, min(.pi / 2 - 0.01, pitch))
+            applyRotation()
         }
 
-        func zoomOut() {
+        func zoomIn(elapsed: CFTimeInterval) {
             guard let cam = scnView?.pointOfView?.camera else { return }
-            cam.fieldOfView = max(minFov, cam.fieldOfView - fovSpeed)
+            cam.fieldOfView = min(maxFov, cam.fieldOfView + fovSpeed * CGFloat(elapsed))
+        }
+
+        func zoomOut(elapsed: CFTimeInterval) {
+            guard let cam = scnView?.pointOfView?.camera else { return }
+            cam.fieldOfView = max(minFov, cam.fieldOfView - fovSpeed * CGFloat(elapsed))
         }
 
         func adjustFov(by delta: CGFloat) {

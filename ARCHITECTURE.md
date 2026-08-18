@@ -12,13 +12,13 @@
 |------|----------|------|
 | 应用框架 | SwiftUI（macOS） | 主界面、状态管理、拖放、文件导入 |
 | 360° 渲染 | SceneKit（`SCNSphere` + 等距圆柱纹理） | 纹理贴在内翻转球体内壁，相机置于球心 |
-| 交互控制 | 自定义 `SCNView` 子类 + `CVDisplayLink` | 鼠标拖拽、WASD 键盘控制、显示刷新率驱动 |
+| 交互控制 | 自定义 `SCNView` 子类 + `NSView.displayLink` | 鼠标拖拽、WASD 键盘控制、显示刷新率驱动 |
 | EXIF 解析 | ImageIO（`CGImageSource`） | 不解码像素即可读取元数据，支持缩略图 |
 | 缩略图 | `CGImageSourceCreateThumbnailAtIndex` | 最大边 200px，避免解码完整 5760×2880 图片 |
 | 地图 | MapKit（`MKMapView` + `NSViewRepresentable`） | 图钉、路线折线、图层切换、选中联动 |
-| 坐标转换 | WGS-84 → GCJ-02 火星坐标算法 | 中国境内 GPS 坐标自动偏移校正 |
+| 坐标转换 | WGS-84 原始坐标 + GCJ-02 地图坐标 | 仅中国大陆地图展示使用偏移坐标 |
 | 文件访问 | App Sandbox + Security-Scoped Resource | 通过 `NSOpenPanel`（`fileImporter`）与拖放获取访问权限 |
-| 并发 | Swift Concurrency（`TaskGroup` / `Task.detached`） | 有界并行加载、后台解码、主线程更新 UI |
+| 并发 | Swift Concurrency（有界 `TaskGroup` / actor） | 可取消并行扫描、串行纹理解码、主线程更新 UI |
 
 ## 3. 目录结构与职责
 
@@ -37,7 +37,7 @@ panopic-viewer/
 ├── Services/
 │   └── PhotoLoaderService.swift    # 照片加载、EXIF/GPS 解析、缩略图、GCJ-02
 ├── panopic-viewer.xcodeproj/       # Xcode 工程
-├── panopic-viewerTests/            # 单元测试（当前为模板占位）
+├── panopic-viewerTests/            # 坐标、排序、缓存和加载单元测试
 └── pano/                           # 样例全景照片（GoPro Max，5760×2880）
 ```
 
@@ -73,8 +73,8 @@ flowchart TD
     J --> K[按拍摄时间排序后写入 PhotoSequence]
     K --> L[selectedIndex = 0 触发 loadTexture]
     L --> M{imageData 已缓存?}
-    M -->|否| N[Task.detached 按需读完整 JPEG]
-    M -->|是| O[Task.detached 解码 CGImage]
+    M -->|否| N[纹理解码 actor 按需读完整 JPEG]
+    M -->|是| O[纹理解码 actor 解码 CGImage]
     N --> O
     O --> P[NSImage 作为 SceneKit 纹理]
     P --> Q[回写 imageData 并裁剪 ±2 缓存]
@@ -101,7 +101,7 @@ flowchart TD
 `ContentView` 根据照片状态切换两种界面：
 
 1. **引导页（未导入照片）**：小窗口显示虚线拖放区与“选择文件夹… / 选择照片…”按钮，拖入或载入后自动放大窗口
-2. **浏览页（有照片）**：原生三栏 `NavigationSplitView`，系统自动处理侧栏折叠、列宽拖拽与标题栏
+2. **浏览页（有照片）**：侧栏 + 详情区的 `NavigationSplitView`，详情区横向组合全景视窗和地图/EXIF 检查器
 
 ```mermaid
 flowchart TD
@@ -117,7 +117,7 @@ flowchart TD
 - **Content**：有照片时全窗口显示 `PanoramaViewerView`；底部用 `safeAreaInset` 挂原生状态栏
 - **Detail**：上为 `MapView`（固定高 300pt），下为 `EXIFPanelView`，系统 `Divider` 分隔
 - **工具栏**：`.primaryAction` 放置“全屏浏览”按钮与单个“打开”菜单（含打开文件夹/打开照片两项），避免多个打开入口在右上角互相干扰；侧栏开关由系统自动提供
-- **全屏**：工具栏按钮调用 `NSApp.keyWindow?.toggleFullScreen`；监听 `NSWindow.didEnter/didExitFullScreenNotification`，进入全屏时把根视图**整体切换为仅含全景的 `fullscreenPanorama`**（不依赖空列收起，避免侧栏留白），切换带 0.3s 淡入淡出 + 轻微缩放的过渡动画，右上角提供“退出全屏”按钮，退出后恢复三栏
+- **全屏**：工具栏按钮调用 `NSWindow.toggleFullScreen`；在 `willEnter/willExitFullScreenNotification` 阶段同步折叠或恢复侧栏与检查器，详情区中的 `PanoramaViewerView` 始终保持同一个实例，因此全屏切换不会重新创建 SceneKit 视窗或重新加载当前纹理；右上角提供“退出全屏”按钮
 - **窗口尺寸**：`defaultSize` 520×400 启动引导页；`onAppear` 时强制回到该尺寸（防止系统窗口状态恢复带出上次的大尺寸）；照片载入成功后 `setFrame` 放大到 1280×820 并居中
 - **文件导入**：`fileImporter` 支持选择文件夹或多个 JPG；`onDrop` 支持拖入文件或文件夹
 - **菜单命令**：`CommandGroup` 提供“文件”菜单入口，通过 `AppState` 的 `@Published` 标记与 `fileImporter` 绑定
@@ -133,7 +133,7 @@ flowchart TD
 |--------|------|
 | `CameraInfo` | 品牌、型号、软件、镜头型号 |
 | `CaptureInfo` | 拍摄时间、分辨率、焦距、光圈、快门、ISO、完整 EXIF 字典 |
-| `LocationInfo` | GCJ-02 坐标、海拔 |
+| `LocationInfo` | 原始 WGS-84、地图显示坐标、海拔 |
 
 `imageData` 是**懒加载缓存**字段：nil 表示未读入内存；`withImageData(_:)` 用于回写，`withoutImageData()` 用于释放。模型不持有任何业务逻辑，仅提供格式化展示的便捷属性（中文日期、分辨率字符串等）。
 
@@ -142,14 +142,14 @@ flowchart TD
 全部为 `nonisolated` 静态方法，可在后台并发执行：
 
 1. **有界并行**：`loadPhotosParallel` 用 `TaskGroup` + 迭代器实现“最多 4 个任务在飞”的工作池，任务完成后才补充下一个，避免大目录一次性并发读取
-2. **单张解析**：`loadPhoto` 先 `Data(contentsOf:)` 读入文件（顺带触发 iCloud 文件下载），再用 `CGImageSourceCreateWithData` 创建只读图像源：
+2. **单张解析**：`loadPhoto` 使用 `CGImageSourceCreateWithURL` 读取元数据和缩略图，不在扫描阶段把完整 JPEG 载入内存：
    - `extractEXIF`：读取顶层 EXIF/TIFF/GPS 字典
-   - `extractGPS`：解析经纬度及 N/S/E/W 参考方向，直接转换为 GCJ-02
+   - `extractGPS`：解析并保留原始 WGS-84；地图坐标按中国大陆边界单独转换为 GCJ-02
    - `generateThumbnail`：200px 缩略图（优先内嵌缩略图，缺省时才解码全图）
    - 日期解析使用**每次新建的 `DateFormatter`**，避免共享非线程安全实例
 3. **懒加载完整数据**：`loadImageData(for:)` 按需读文件（带 Security-Scoped Resource 生命周期）；`decodeImage(from:)` 解码完整 `CGImage` 供纹理使用
 4. **排序**：有拍摄时间按时间升序，时间缺失或相同时按文件名升序
-5. **GCJ-02 转换**：判断坐标是否在中国境内（经纬度矩形范围），是则执行 WGS-84 → GCJ-02 偏移算法，使图钉与 Apple 地图对齐
+5. **GCJ-02 转换**：使用大陆边界多边形并排除港澳台及周边国家，仅为地图生成偏移坐标；EXIF 面板始终显示原始 WGS-84
 
 ### 5.5 PanoramaViewerView（360° 渲染与交互）
 
@@ -178,7 +178,8 @@ flowchart TD
 
 #### 输入与显示刷新
 
-- `CVDisplayLink` 常驻运行，但只有在按下 WASD/Q/E/Z/C 时（`needsDisplayLinkTick`）才向主线程派发 `updateFrame()`，以显示刷新率平滑移动
+- `NSView.displayLink` 绑定视图所在显示器并在主运行循环回调；无按键时暂停，视图销毁时主动失效
+- 旋转、缩放和连续切换均按实际时间计算，在 60 Hz 与 120 Hz 屏幕上速度一致
 - `addLocalMonitorForEvents` 在应用内捕获 keyUp/keyDown，焦点不在 SCNView 时键盘仍可控
 - Q/E 切换照片带 15 帧冷却（约 0.25s），支持长按连续切换
 - 底部悬浮导航条提供左右箭头按钮与 “n / N” 计数，并绑定 `←` / `→` 快捷键
@@ -219,7 +220,7 @@ flowchart TD
 ### 6.2 并行策略
 
 - 初始解析：`TaskGroup` 有界并发 4
-- 完整数据读取与解码：`Task.detached`，两次独立后台任务（读盘 → 解码）
+- 完整数据读取与解码：串行 actor，取消会沿结构化任务传播，避免快速切换产生并发全图解码
 - 拖放解析：`withCheckedContinuation` 桥接 `NSItemProvider` 回调
 - 后台任务只捕获 Sendable 值（`URL` / `Data`），为 Swift 6 严格并发做准备
 
@@ -237,12 +238,12 @@ flowchart TD
 3. **懒加载完整数据**：EXIF/缩略图阶段不解码像素，完整 JPEG 只在选中时读取，兼顾首屏速度与浏览切换速度
 4. **双球交叉淡化**：切换照片不闪黑，旧纹理在动画完成后释放
 5. **updateNSView 去重**：`lastImage` 与 `lastSelectedIndex` 两个“最后状态”标记，避免 SwiftUI 高频刷新触发无意义的纹理淡化与地图重定位
-6. **沙盒 + iCloud 兼容**：先 `Data(contentsOf:)` 触发 iCloud 文件下载，再用 `CGImageSourceCreateWithData` 解析；完整数据读取同样带 Security-Scoped Resource 生命周期
-7. **GCJ-02 转换**：中国境内坐标自动偏移，境外原样返回
+6. **沙盒 + iCloud 兼容**：元数据阶段由 ImageIO 通过 URL 按需读取；完整数据读取带 Security-Scoped Resource 生命周期
+7. **GCJ-02 转换**：原始 WGS-84 永久保留，仅中国大陆地图坐标执行偏移
 8. **主线程 UI + 后台解析**：`SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` 与 `nonisolated` 服务方法配合，兼顾安全与性能
-9. **原生三栏界面**：`NavigationSplitView`（Sidebar / Content / Detail）+ 系统工具栏与“文件”菜单，交互习惯与 macOS 系统应用一致
+9. **原生分栏界面**：`NavigationSplitView` 侧栏 + 详情区（全景视窗与地图/EXIF 检查器）+ 系统工具栏与“文件”菜单，交互习惯与 macOS 系统应用一致
 10. **快速切换不白屏**：任务取消不再清空纹理、旧动画回调不误清新纹理、空纹理用黑色占位，三重保护覆盖切换竞态
-11. **引导小窗口 + 沉浸全屏**：未导入照片时用 520×400 小窗口集中引导拖放/选择；全屏浏览时根视图整体切换到纯全景视图，彻底移除侧栏与检查器，避免空白栏
+11. **引导小窗口 + 沉浸全屏**：未导入照片时用 520×400 小窗口集中引导拖放/选择；全屏浏览时折叠侧栏与检查器并扩展同一个全景视窗，保留相机和纹理状态
 
 ## 8. 功能清单
 
@@ -259,13 +260,13 @@ flowchart TD
   - 启动时以引导小窗口提示拖放或选择，载入后自动放大为浏览器窗口
   - 按拍摄时间排序，相同时按文件名排序
   - 侧边栏 2:1 缩略图列表，显示文件名与拍摄时间
-  - 全屏浏览（工具栏按钮 / Control+Command+F），全屏时仅显示全景，退出后恢复三栏
+  - 全屏浏览（工具栏按钮 / Control+Command+F），全屏时仅显示全景，退出后恢复侧栏和地图/EXIF 检查器
   - 加载遮罩显示进度
 - **GPS 地图**
   - 带 GPS 照片图钉标注、拍摄顺序虚线路线
   - 标准 / 卫星 / 混合图层
   - 选中照片自动居中高亮，点图钉跳转照片
-  - WGS-84 → GCJ-02 自动转换（中国境内）
+  - 原始 WGS-84 与地图坐标分离，仅中国大陆自动转换 GCJ-02
 - **EXIF 元数据**
   - 文件、相机、拍摄参数、位置信息
   - 完整 EXIF 折叠查看，支持文本复制
@@ -275,19 +276,17 @@ flowchart TD
 
 ### 已知技术债 / 后续方向
 
-- `CVDisplayLink` 系列 API 已在 macOS 15+ 废弃，工程部署目标为 macOS 26.5，建议迁移到 `NSView.displayLink(target:selector:)`
-- `loadPhoto` 仍会整读文件字节（换取 iCloud 兼容性）；若不再需要 iCloud，可改用 `CGImageSourceCreateWithURL` 进一步减少初始 I/O
-- 单元测试目前为 Xcode 模板占位；GCJ-02 转换、排序、EXIF 解析等纯函数适合优先补测试
+- UI 自动化包含启动引导页烟雾测试；真实文件选择和全景交互仍适合继续扩充端到端覆盖
 - `PhotoSequence.clear()` 已实现但暂无 UI 入口（可加“重新打开/清空”）
 
 ## 9. 构建与运行
 
 - Xcode 27+（工程使用 Xcode 27 beta 验证编译通过）
-- 部署目标：`MACOSX_DEPLOYMENT_TARGET = 26.5`（`project.pbxproj`）
+- 部署目标：`MACOSX_DEPLOYMENT_TARGET = 14.0`（`project.pbxproj`）
 - Swift 5 语言模式，`SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`
 - `ENABLE_HARDENED_RUNTIME = YES`，App Sandbox 启用
 - Bundle ID：`im.wtq.panopic-viewer`
-- 版本：1.0（Build 1），`PRODUCT_NAME = 环幕`
+- 版本：1.1.0（Build 2），`PRODUCT_NAME = 环幕`
 
 ### 9.1 Debug 构建
 

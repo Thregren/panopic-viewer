@@ -9,6 +9,9 @@ struct ContentView: View {
     @State private var isFullscreenViewer = false
     @State private var isDropTargeted = false
     @State private var showKeyboardHelp = false
+    @State private var activeLoadID = UUID()
+    @State private var hostWindowNumber: Int?
+    @State private var splitVisibility: NavigationSplitViewVisibility = .all
 
     private static let browserSize = CGSize(width: 1280, height: 820)
     private static let onboardingSize = CGSize(width: 520, height: 400)
@@ -23,17 +26,12 @@ struct ContentView: View {
                     onboardingView
                         .frame(minWidth: 520, minHeight: 380)
                 }
-            } else if isFullscreenViewer {
-                fullscreenPanorama
-                    .frame(minWidth: 900, minHeight: 520)
-                    .transition(.opacity.combined(with: .scale(scale: 1.02)))
             } else {
                 mainBrowser
                     .frame(minWidth: 900, minHeight: 520)
-                    .transition(.opacity)
             }
         }
-        .alert("加载错误", isPresented: .init(
+        .alert("加载结果", isPresented: .init(
             get: { sequence.errorMessage != nil },
             set: { if !$0 { sequence.errorMessage = nil } }
         )) {
@@ -50,11 +48,39 @@ struct ContentView: View {
             if case .success(let urls) = result, !urls.isEmpty { loadFiles(urls) }
         }
         .onDrop(of: [.fileURL], isTargeted: nil) { handleDrop($0) }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
-            withAnimation(.easeInOut(duration: 0.3)) { isFullscreenViewer = true }
+        .background(WindowAccessor { hostWindowNumber = $0.windowNumber })
+        // Switch the content at the beginning of the native window animation.
+        // Waiting for didEnterFullScreen makes the old split view disappear only
+        // after the window has finished expanding, which feels like a hard cut.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { notification in
+            guard isNotificationForHostWindow(notification) else { return }
+            withAnimation(.easeInOut(duration: 0.32)) {
+                isFullscreenViewer = true
+                splitVisibility = .detailOnly
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
-            withAnimation(.easeInOut(duration: 0.3)) { isFullscreenViewer = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { notification in
+            guard isNotificationForHostWindow(notification) else { return }
+            withAnimation(.easeInOut(duration: 0.32)) {
+                isFullscreenViewer = false
+                splitVisibility = .all
+            }
+        }
+        // Keep state correct if the system cancels or completes a transition
+        // without delivering the expected will* notification.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
+            guard isNotificationForHostWindow(notification) else { return }
+            if !isFullscreenViewer {
+                isFullscreenViewer = true
+                splitVisibility = .detailOnly
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { notification in
+            guard isNotificationForHostWindow(notification) else { return }
+            if isFullscreenViewer {
+                isFullscreenViewer = false
+                splitVisibility = .all
+            }
         }
         .onChange(of: sequence.photos.isEmpty) { _, isEmpty in
             if !isEmpty {
@@ -67,6 +93,7 @@ struct ContentView: View {
                 resizeWindow(to: Self.onboardingSize)
             }
         }
+        .onDisappear { photoLoadTask?.cancel() }
     }
 
     // MARK: - Onboarding（未导入照片时的小窗口）
@@ -136,22 +163,34 @@ struct ContentView: View {
             Text("请稍候")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if sequence.totalFileCount > 0 {
+                ProgressView(
+                    value: Double(sequence.processedFileCount),
+                    total: Double(sequence.totalFileCount)
+                )
+                .frame(width: 240)
+                Text("\(sequence.processedFileCount) / \(sequence.totalFileCount)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    // MARK: - Main Browser（三栏浏览）
+    // MARK: - Main Browser
+    // The viewer stays in the detail tree in both normal and full-screen modes.
+    // Only the surrounding columns are collapsed, so SceneKit keeps the same
+    // NSView, camera state, and texture while the window expands.
 
     private var mainBrowser: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $splitVisibility) {
             sidebar
-        } content: {
-            contentColumn
         } detail: {
-            inspectorColumn
+            browserDetail
         }
         .navigationSplitViewStyle(.balanced)
+        .toolbar(isFullscreenViewer ? .hidden : .visible, for: .windowToolbar)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
@@ -169,6 +208,37 @@ struct ContentView: View {
                     Label("打开", systemImage: "folder.badge.plus")
                 }
                 .help("打开文件夹或照片")
+            }
+        }
+    }
+
+    private var browserDetail: some View {
+        HStack(spacing: 0) {
+            contentColumn
+
+            if !isFullscreenViewer {
+                Divider()
+                    .transition(.opacity)
+
+                inspectorColumn
+                    .frame(width: 360)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .background(Color.black)
+        .animation(.easeInOut(duration: 0.32), value: isFullscreenViewer)
+        .overlay(alignment: .topTrailing) {
+            if isFullscreenViewer {
+                Button {
+                    toggleFullScreen()
+                } label: {
+                    Label("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .padding(14)
+                .help("退出全屏（Esc 或 Control+Command+F）")
+                .transition(.opacity)
             }
         }
     }
@@ -191,27 +261,6 @@ struct ContentView: View {
         }
         .navigationTitle("环幕")
         .background(Color.black)
-    }
-
-    // MARK: - Fullscreen（只保留全景，不依赖空列收起，避免侧栏留白）
-
-    private var fullscreenPanorama: some View {
-        panoramaBase
-            .overlay(alignment: .topTrailing) {
-                Button {
-                    toggleFullScreen()
-                } label: {
-                    Label("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .padding(14)
-                .help("退出全屏（Esc 或 Control+Command+F）")
-            }
-            .safeAreaInset(edge: .bottom) {
-                statusBar
-            }
-            .background(Color.black)
     }
 
     private var panoramaBase: some View {
@@ -332,8 +381,8 @@ struct ContentView: View {
                     .controlSize(.regular)
                 Text("正在载入照片…")
                     .font(.headline)
-                if !sequence.photos.isEmpty {
-                    Text("已添加 \(sequence.photos.count) 张")
+                if sequence.totalFileCount > 0 {
+                    Text("已处理 \(sequence.processedFileCount) / \(sequence.totalFileCount)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -346,31 +395,59 @@ struct ContentView: View {
     // MARK: - Load
 
     private func loadFolder(_ folderURL: URL) {
-        photoLoadTask?.cancel()
-        sequence.isLoading = true
-        sequence.errorMessage = nil
-        photoLoadTask = Task {
-            let photos = await PhotoLoaderService.loadPhotos(from: folderURL)
-            guard !Task.isCancelled else { return }
-            sequence.photos = photos
-            sequence.selectedIndex = photos.isEmpty ? nil : 0
-            sequence.isLoading = false
-            if photos.isEmpty { sequence.errorMessage = "未找到可用的 JPG 照片" }
-        }
+        startLoading(.folder(folderURL))
     }
 
     private func loadFiles(_ urls: [URL]) {
+        startLoading(.files(urls))
+    }
+
+    private func startLoading(_ source: PhotoLoadSource) {
         photoLoadTask?.cancel()
-        sequence.isLoading = true
-        sequence.errorMessage = nil
+        let loadID = UUID()
+        activeLoadID = loadID
+        sequence.beginLoading()
+
         photoLoadTask = Task {
-            let photos = await PhotoLoaderService.loadPhotos(from: urls)
-            guard !Task.isCancelled else { return }
-            sequence.photos = photos
-            sequence.selectedIndex = photos.isEmpty ? nil : 0
-            sequence.isLoading = false
-            if photos.isEmpty { sequence.errorMessage = "未能加载任何 JPG 照片" }
+            do {
+                let progress: PhotoLoaderService.ProgressHandler = { processed, total in
+                    guard activeLoadID == loadID else { return }
+                    sequence.updateLoadingProgress(processed: processed, total: total)
+                }
+                let result: PhotoLoadResult
+                switch source {
+                case .folder(let url):
+                    result = try await PhotoLoaderService.loadPhotos(from: url, progress: progress)
+                case .files(let urls):
+                    result = try await PhotoLoaderService.loadPhotos(from: urls, progress: progress)
+                }
+
+                guard !Task.isCancelled, activeLoadID == loadID else { return }
+                sequence.photos = result.photos
+                sequence.selectedIndex = result.photos.isEmpty ? nil : 0
+                sequence.finishLoading()
+                sequence.errorMessage = loadMessage(for: result)
+            } catch is CancellationError {
+                guard activeLoadID == loadID else { return }
+                sequence.finishLoading()
+            } catch {
+                guard activeLoadID == loadID else { return }
+                sequence.finishLoading()
+                sequence.errorMessage = error.localizedDescription
+            }
         }
+    }
+
+    private func loadMessage(for result: PhotoLoadResult) -> String? {
+        if result.photos.isEmpty {
+            if let firstFailure = result.failures.first {
+                return "未能加载照片。\(firstFailure.url.lastPathComponent)：\(firstFailure.reason)"
+            }
+            return "未找到可用的 JPG 照片"
+        }
+        guard !result.failures.isEmpty else { return nil }
+        let firstFailure = result.failures[0]
+        return "已加载 \(result.photos.count) 张，跳过 \(result.failures.count) 张。\n\(firstFailure.url.lastPathComponent)：\(firstFailure.reason)"
     }
 
     // MARK: - Drop
@@ -418,18 +495,52 @@ struct ContentView: View {
     // MARK: - Window
 
     private func toggleFullScreen() {
-        let window = NSApp.keyWindow
-            ?? NSApp.windows.first { $0.styleMask.contains(.fullScreen) }
-            ?? NSApp.windows.first { $0.isVisible && !$0.isMiniaturized }
-        window?.toggleFullScreen(nil)
+        hostWindow?.toggleFullScreen(nil)
     }
 
     private func resizeWindow(to size: CGSize) {
-        let window = NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible && !$0.isMiniaturized }
-        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        guard let window = hostWindow, !window.styleMask.contains(.fullScreen) else { return }
         let origin = CGPoint(x: window.frame.midX - size.width / 2,
                              y: window.frame.midY - size.height / 2)
         window.setFrame(NSRect(origin: origin, size: size), display: true, animate: true)
+    }
+
+    private var hostWindow: NSWindow? {
+        if let hostWindowNumber,
+           let window = NSApp.windows.first(where: { $0.windowNumber == hostWindowNumber }) {
+            return window
+        }
+        return NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible && !$0.isMiniaturized }
+    }
+
+    private func isNotificationForHostWindow(_ notification: Notification) -> Bool {
+        guard let window = notification.object as? NSWindow else { return false }
+        return hostWindowNumber == nil || window.windowNumber == hostWindowNumber
+    }
+}
+
+private enum PhotoLoadSource {
+    case folder(URL)
+    case files([URL])
+}
+
+private struct WindowAccessor: NSViewRepresentable {
+    let onResolve: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        resolveWindow(for: view)
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        resolveWindow(for: view)
+    }
+
+    private func resolveWindow(for view: NSView) {
+        DispatchQueue.main.async {
+            if let window = view.window { onResolve(window) }
+        }
     }
 }
 

@@ -23,14 +23,14 @@ final class panopic_viewerUITests: XCTestCase {
     }
 
     @MainActor
-    func testExample() throws {
-        // UI tests must launch the application that they test.
+    func testOnboarding() throws {
         let app = XCUIApplication()
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch()
 
-        // Use XCTAssert and related functions to verify your tests produce the correct results.
-        // XCUIAutomation Documentation
-        // https://developer.apple.com/documentation/xcuiautomation
+        XCTAssertTrue(app.buttons["选择文件夹…"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["选择照片…"].exists)
+        XCTAssertTrue(app.staticTexts["拖入全景照片或文件夹"].exists)
     }
 
     @MainActor

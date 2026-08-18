@@ -7,6 +7,8 @@ final class PhotoSequence: ObservableObject {
     @Published var selectedIndex: Int? = nil
     @Published var isLoading = false
     @Published var errorMessage: String? = nil
+    @Published private(set) var processedFileCount = 0
+    @Published private(set) var totalFileCount = 0
 
     var selectedPhoto: PanoramaPhoto? {
         guard let idx = selectedIndex, photos.indices.contains(idx) else { return nil }
@@ -32,6 +34,24 @@ final class PhotoSequence: ObservableObject {
         photos = []
         selectedIndex = nil
         errorMessage = nil
+    }
+
+    func beginLoading() {
+        isLoading = true
+        errorMessage = nil
+        processedFileCount = 0
+        totalFileCount = 0
+    }
+
+    func updateLoadingProgress(processed: Int, total: Int) {
+        processedFileCount = processed
+        totalFileCount = total
+    }
+
+    func finishLoading() {
+        isLoading = false
+        processedFileCount = 0
+        totalFileCount = 0
     }
 
     /// Stores the lazily-loaded full JPEG data for a photo.

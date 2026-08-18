@@ -23,7 +23,10 @@ struct CaptureInfo {
 }
 
 struct LocationInfo {
-    let coordinate: CLLocationCoordinate2D?
+    /// Original WGS-84 coordinate from the photo metadata.
+    let originalCoordinate: CLLocationCoordinate2D?
+    /// Coordinate adjusted only for display on mainland China map tiles.
+    let mapCoordinate: CLLocationCoordinate2D?
     let altitude: Double?
 }
 
@@ -55,7 +58,8 @@ struct PanoramaPhoto: Identifiable, Hashable {
     var exposureTime:  Double?                  { capture.exposureTime }
     var iso:           Int?                     { capture.iso }
     var exifProperties: [String: Any]           { capture.exifProperties }
-    var gpsCoordinate: CLLocationCoordinate2D?  { location.coordinate }
+    var gpsCoordinate: CLLocationCoordinate2D?  { location.originalCoordinate }
+    var mapCoordinate: CLLocationCoordinate2D?  { location.mapCoordinate }
     var altitude:      Double?                  { location.altitude }
 
     // MARK: Hashable

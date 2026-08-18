@@ -10,7 +10,7 @@ struct MapView: View {
 
     private var gpsPhotos: [(index: Int, photo: PanoramaPhoto)] {
         photos.enumerated().compactMap { idx, photo in
-            photo.gpsCoordinate != nil ? (idx, photo) : nil
+            photo.mapCoordinate != nil ? (idx, photo) : nil
         }
     }
 
@@ -43,27 +43,12 @@ struct MapView: View {
 
     // MARK: - Empty State
 
-    @ViewBuilder
     private var emptyState: some View {
-        if #available(macOS 14, *) {
-            ContentUnavailableView(
-                "无位置信息",
-                systemImage: "location.slash",
-                description: Text("当前照片序列中无 GPS 坐标")
-            )
-        } else {
-            VStack(spacing: 8) {
-                Image(systemName: "location.slash")
-                    .font(.system(size: 32))
-                    .foregroundStyle(.secondary)
-                Text("无位置信息")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                Text("当前照片序列中无 GPS 坐标")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            }
-        }
+        ContentUnavailableView(
+            "无位置信息",
+            systemImage: "location.slash",
+            description: Text("当前照片序列中无 GPS 坐标")
+        )
     }
 
     // MARK: - Map Type Picker
@@ -127,7 +112,7 @@ private struct MapKitRepresentable: NSViewRepresentable {
 
             let annotations: [PhotoAnnotation] = gpsPhotos.map { idx, photo in
                 PhotoAnnotation(
-                    coordinate: photo.gpsCoordinate!,
+                    coordinate: photo.mapCoordinate!,
                     title: photo.fileName,
                     photoIndex: idx
                 )
@@ -135,7 +120,7 @@ private struct MapKitRepresentable: NSViewRepresentable {
             mapView.addAnnotations(annotations)
 
             if gpsPhotos.count >= 2 {
-                let coords = gpsPhotos.compactMap(\.photo.gpsCoordinate)
+                let coords = gpsPhotos.compactMap(\.photo.mapCoordinate)
                 let polyline = MKPolyline(coordinates: coords, count: coords.count)
                 mapView.addOverlay(polyline)
             }
